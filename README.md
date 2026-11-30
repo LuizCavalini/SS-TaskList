@@ -1,8 +1,9 @@
 # Task List
 
-Flutter task list with login, server-side persistence and an animated
-completion effect, built over three assignments of the Smartphone Software
-course at UFRJ. The whole app lives in a single `main.dart` so it runs as-is
+Flutter task list with login, server-side persistence, an animated
+completion effect and a ChatGPT assistant that plans an event and turns it
+into tasks, built over four assignments of the Smartphone Software course at
+UFRJ. The whole app lives in a single `main.dart` so it runs as-is
 in DartPad.
 
 ## Features
@@ -20,6 +21,11 @@ in DartPad.
   delete as the button).
 - **Animated completion.** The completed task lifts off, slides over the list
   to its new position and tilts on the way down, levelling out as it lands.
+- **Side menu** on both screens: task list, chat, start a new conversation and
+  log out.
+- **Chat with an assistant** that asks about the event you are planning and
+  ends with a list of tasks. You can keep chatting, replace your task list
+  with it, or add its tasks to the list you already have.
 
 ## How the completion animation works
 
@@ -46,6 +52,23 @@ retargets.
 Only completion is animated. Uncompleting, adding and deleting update the
 list instantly.
 
+## How the chat works
+
+After logging in, the app loads the user's conversations and opens the most
+recent one, creating a new one if there is none. Messages are drawn as speech
+bubbles by a `CustomPainter`: a rounded body plus a small tail, both with a
+soft shadow, pointing left for the assistant and right for the user.
+
+Sending is blocked while the assistant is answering, since the API accepts a
+single reply per question. The user's message shows up right away and is
+taken back, with the text restored to the field, if the request fails.
+
+When the assistant answers with a task list instead of a question, a dialog
+offers three choices. *Criar nova lista* replaces the saved list;
+*Adicionar à minha lista* appends the new tasks after the pending ones,
+skipping titles that already exist, since the title is the task's key.
+Either way the app opens the task list afterwards.
+
 ## Server sync
 
 The app talks to a PostgREST API provided by the course. Requests go through
@@ -60,8 +83,12 @@ editing `pubspec.yaml`.
 | Load tasks | `GET /tarefas` — `[]` means the user has no list yet |
 | First save | `POST /tarefas` with `{email, valor}` |
 | Later saves | `PATCH /tarefas?email=eq.<email>` with `{valor}` |
+| Load the chat | `GET /conversas` — newest first, with all messages |
+| New conversation | `POST /rpc/cria_conversa` |
+| Send a message | `POST /rpc/envia_resposta` → `{pergunta}` or `{tarefas}` |
 
-Every call to `/tarefas` carries `Authorization: Bearer <token>`, and any
+Every call except sign up and log in carries
+`Authorization: Bearer <token>`, and any
 `401` sends the user back to the login screen.
 
 Two details of the API shape the save logic. `PATCH` answers `204` even when
@@ -78,7 +105,7 @@ position, so the list reloads in the same order.
 
 | File | Description |
 |---|---|
-| `lib/main.dart` | The whole app: API calls, login, sign-up and task list screens |
+| `lib/main.dart` | The whole app: API calls, side menu, login, sign-up, task list and chat screens |
 | `pubspec.yaml` | Project metadata — no packages beyond Flutter |
 
 ## Running
