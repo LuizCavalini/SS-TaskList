@@ -6,7 +6,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-const base = 'https://barra.cos.ufrj.br/t5/rest';
+const base = 'https://barra.cos.ufrj.br/t7/rest';
 
 const fundo = Color(0xFF151A20);
 const superficie = Color(0xFF1D242C);
@@ -18,11 +18,14 @@ const erroCor = Color(0xFFF07167);
 const perigo = Color(0xFFC0392B);
 
 const corItem = Color(0xFF222A33);
+const corBalao = Color(0xFF2A333E);
+const acentoSuave = Color(0x263D8BFD);
 
 const altura = 48.0;
 const duracao = Duration(milliseconds: 700);
 const curva = Curves.easeInOutCubic;
 const inclinacao = 0.09;
+const cauda = 10.0;
 
 void main() => runApp(const App());
 
@@ -221,6 +224,109 @@ Future<bool> salvarLista(Sessao sessao, List valor) async {
   return linhas.isNotEmpty;
 }
 
+class Mensagem {
+  final String papel;
+  final String conteudo;
+
+  Mensagem(this.papel, this.conteudo);
+
+  bool get doUsuario => papel == 'usuario';
+}
+
+class Conversa {
+  final String id;
+  final List<Mensagem> mensagens;
+
+  Conversa(this.id, this.mensagens);
+}
+
+Future<Conversa?> baixarConversa(Sessao sessao) async {
+  final r = await requisitar(
+    'GET',
+    '$base/conversas',
+    cabecalhos(sessao.token),
+  );
+
+  if (r.status == 401) throw ApiErro(401, 'Sessão expirada.');
+  if (r.status != 200) {
+    throw ApiErro(r.status, mensagemDoErro(r, 'Falha ao ler a conversa.'));
+  }
+
+  final conversas = jsonDecode(r.corpo) as List;
+  if (conversas.isEmpty) return null;
+
+  final primeira = conversas.first;
+  final mensagens = (primeira['mensagens'] as List? ?? [])
+      .map((m) => Mensagem('${m['papel']}', '${m['conteudo']}'))
+      .toList();
+  return Conversa('${primeira['id']}', mensagens);
+}
+
+Future<String> criarConversa(Sessao sessao) async {
+  final r = await requisitar(
+    'POST',
+    '$base/rpc/cria_conversa',
+    cabecalhos(sessao.token),
+    '{}',
+  );
+
+  if (r.status == 401) throw ApiErro(401, 'Sessão expirada.');
+  if (r.status != 200) {
+    throw ApiErro(r.status, mensagemDoErro(r, 'Falha ao criar a conversa.'));
+  }
+  return '${jsonDecode(r.corpo)}';
+}
+
+Future<Map<String, dynamic>> enviarResposta(
+  Sessao sessao,
+  String conversaId,
+  String texto,
+) async {
+  final r = await requisitar(
+    'POST',
+    '$base/rpc/envia_resposta',
+    cabecalhos(sessao.token),
+    jsonEncode({'conversa_id': conversaId, 'resposta': texto}),
+  );
+
+  if (r.status == 401) throw ApiErro(401, 'Sessão expirada.');
+  if (r.status != 200) {
+    throw ApiErro(r.status, mensagemDoErro(r, 'Falha ao enviar a mensagem.'));
+  }
+  return Map<String, dynamic>.from(jsonDecode(r.corpo));
+}
+
+Future<void> gravarTarefas(
+  Sessao sessao,
+  List<String> novas, {
+  required bool substituir,
+}) async {
+  final existentes = await baixarTarefas(sessao);
+  final atuais = substituir ? <Tarefa>[] : (existentes ?? <Tarefa>[]);
+  final pendentes = atuais.where((t) => !t.feito).toList();
+  final feitas = atuais.where((t) => t.feito).toList();
+
+  for (final titulo in novas.map((t) => t.trim())) {
+    if (titulo.isEmpty) continue;
+    if ([...pendentes, ...feitas].any((t) => t.titulo == titulo)) continue;
+    pendentes.add(Tarefa(titulo));
+  }
+
+  final todas = [...pendentes, ...feitas];
+  final valor = [
+    for (var i = 0; i < todas.length; i++)
+      {'titulo': todas[i].titulo, 'concluida': todas[i].feito, 'ordem': i}
+  ];
+
+  if (existentes == null) {
+    final criou = await criarLista(sessao, valor);
+    if (!criou) await salvarLista(sessao, valor);
+  } else {
+    final alterou = await salvarLista(sessao, valor);
+    if (!alterou) await criarLista(sessao, valor);
+  }
+}
+
 InputDecoration decoracao(String rotulo) {
   return InputDecoration(
     labelText: rotulo,
@@ -293,6 +399,164 @@ Widget aviso(String mensagem) {
   );
 }
 
+Future<void> avisarSessaoExpirada(BuildContext context) {
+  return showDialog(
+    context: context,
+    barrierDismissible: false,
+    builder: (dialogo) => AlertDialog(
+      backgroundColor: superficie,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+      title: const Text(
+        'Sessão expirada',
+        style: TextStyle(color: texto, fontSize: 17),
+      ),
+      content: const Text(
+        'O token vale 5 minutos e já venceu. Entre de novo para continuar.',
+        style: TextStyle(color: textoFraco, fontSize: 14),
+      ),
+      actions: [
+        FilledButton(
+          onPressed: () => Navigator.pop(dialogo),
+          style: FilledButton.styleFrom(
+            backgroundColor: acento,
+            foregroundColor: Colors.white,
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+          ),
+          child: const Text('Voltar ao login'),
+        ),
+      ],
+    ),
+  );
+}
+
+void novaConversa(BuildContext context, Sessao sessao) async {
+  final navegador = Navigator.of(context);
+  final mensageiro = ScaffoldMessenger.of(context);
+
+  try {
+    await criarConversa(sessao);
+    navegador.pushReplacement(
+      MaterialPageRoute(builder: (_) => Chat(sessao: sessao)),
+    );
+  } on ApiErro catch (e) {
+    if (e.status == 401) {
+      navegador.pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => const Login()),
+        (rota) => false,
+      );
+      return;
+    }
+    mensageiro.showSnackBar(SnackBar(content: Text(e.mensagem)));
+  } catch (e) {
+    debugPrint('falha na requisição: $e');
+    mensageiro.showSnackBar(
+      const SnackBar(content: Text('Não foi possível falar com o servidor.')),
+    );
+  }
+}
+
+Widget botaoDoMenu() {
+  return Builder(
+    builder: (contexto) => IconButton(
+      tooltip: 'Menu',
+      onPressed: () => Scaffold.of(contexto).openDrawer(),
+      icon: const Icon(Icons.menu, color: textoFraco),
+    ),
+  );
+}
+
+Widget menu(BuildContext context, Sessao sessao, String atual) {
+  void abrir(String destino, Widget tela) {
+    final navegador = Navigator.of(context);
+    navegador.pop();
+    if (destino == atual) return;
+    navegador.pushReplacement(MaterialPageRoute(builder: (_) => tela));
+  }
+
+  Widget item(IconData icone, String rotulo, bool marcado, VoidCallback acao) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+      child: ListTile(
+        leading: Icon(icone, size: 21),
+        title: Text(rotulo, style: const TextStyle(fontSize: 14.5)),
+        selected: marcado,
+        iconColor: textoFraco,
+        textColor: texto,
+        selectedColor: acento,
+        selectedTileColor: acentoSuave,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+        onTap: acao,
+      ),
+    );
+  }
+
+  return Drawer(
+    backgroundColor: superficie,
+    shape: const RoundedRectangleBorder(),
+    child: SafeArea(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.check_circle, color: acento, size: 28),
+                const SizedBox(height: 14),
+                Text(
+                  sessao.nome,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    color: texto,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  sessao.email,
+                  style: const TextStyle(fontSize: 12, color: textoFraco),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+          ),
+          const Divider(color: divisor, height: 1),
+          const SizedBox(height: 10),
+          item(
+            Icons.checklist,
+            'Lista de Tarefas',
+            atual == 'lista',
+            () => abrir('lista', Lista(sessao: sessao)),
+          ),
+          item(
+            Icons.chat_bubble_outline,
+            'Chat',
+            atual == 'chat',
+            () => abrir('chat', Chat(sessao: sessao)),
+          ),
+          item(Icons.add_comment_outlined, 'Iniciar outra conversa', false, () {
+            Navigator.pop(context);
+            novaConversa(context, sessao);
+          }),
+          const Spacer(),
+          const Divider(color: divisor, height: 1),
+          const SizedBox(height: 6),
+          item(Icons.logout, 'Logout', false, () {
+            Navigator.of(context).pushAndRemoveUntil(
+              MaterialPageRoute(builder: (_) => const Login()),
+              (rota) => false,
+            );
+          }),
+          const SizedBox(height: 10),
+        ],
+      ),
+    ),
+  );
+}
+
 class Login extends StatefulWidget {
   const Login({super.key});
 
@@ -332,7 +596,7 @@ class _LoginState extends State<Login> {
       if (!mounted) return;
       Navigator.pushReplacement(
         context,
-        MaterialPageRoute(builder: (_) => Lista(sessao: sessao)),
+        MaterialPageRoute(builder: (_) => Chat(sessao: sessao)),
       );
     } on ApiErro catch (e) {
       if (!mounted) return;
@@ -770,34 +1034,7 @@ class _ListaState extends State<Lista> {
     }
     apagando.clear();
 
-    await showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogo) => AlertDialog(
-        backgroundColor: superficie,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-        title: const Text(
-          'Sessão expirada',
-          style: TextStyle(color: texto, fontSize: 17),
-        ),
-        content: const Text(
-          'O token vale 5 minutos e já venceu. Entre de novo para continuar.',
-          style: TextStyle(color: textoFraco, fontSize: 14),
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogo),
-            style: FilledButton.styleFrom(
-              backgroundColor: acento,
-              foregroundColor: Colors.white,
-              shape:
-                  RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-            ),
-            child: const Text('Voltar ao login'),
-          ),
-        ],
-      ),
-    );
+    await avisarSessaoExpirada(context);
 
     if (!mounted) return;
     voltarAoLogin();
@@ -945,6 +1182,7 @@ class _ListaState extends State<Lista> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      drawer: menu(context, widget.sessao, 'lista'),
       body: SafeArea(
         child: Center(
           child: ConstrainedBox(
@@ -973,6 +1211,8 @@ class _ListaState extends State<Lista> {
   Widget topo() {
     return Row(
       children: [
+        botaoDoMenu(),
+        const SizedBox(width: 6),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1020,11 +1260,6 @@ class _ListaState extends State<Lista> {
           tooltip: 'Recarregar',
           onPressed: carregando ? null : carregar,
           icon: const Icon(Icons.refresh, size: 19, color: textoFraco),
-        ),
-        IconButton(
-          tooltip: 'Sair',
-          onPressed: voltarAoLogin,
-          icon: const Icon(Icons.logout, size: 18, color: textoFraco),
         ),
       ],
     );
@@ -1298,4 +1533,508 @@ class _ListaState extends State<Lista> {
       ],
     );
   }
+}
+
+class Chat extends StatefulWidget {
+  final Sessao sessao;
+
+  const Chat({super.key, required this.sessao});
+
+  @override
+  State<Chat> createState() => _ChatState();
+}
+
+class _ChatState extends State<Chat> {
+  final campo = TextEditingController();
+  final cursor = FocusNode();
+  final rolagem = ScrollController();
+  final mensagens = <Mensagem>[];
+
+  String? conversaId;
+  bool carregando = true;
+  bool aguardando = false;
+  bool saiu = false;
+
+  @override
+  void initState() {
+    super.initState();
+    carregar();
+  }
+
+  @override
+  void dispose() {
+    campo.dispose();
+    cursor.dispose();
+    rolagem.dispose();
+    super.dispose();
+  }
+
+  void avisar(String texto, {SnackBarAction? acao}) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(texto), action: acao));
+  }
+
+  void descer() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!rolagem.hasClients) return;
+      rolagem.animateTo(
+        rolagem.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeOut,
+      );
+    });
+  }
+
+  void carregar() async {
+    setState(() => carregando = true);
+
+    try {
+      var conversa = await baixarConversa(widget.sessao);
+      if (conversa == null) {
+        await criarConversa(widget.sessao);
+        conversa = await baixarConversa(widget.sessao);
+      }
+      if (!mounted) return;
+
+      setState(() {
+        conversaId = conversa?.id;
+        mensagens
+          ..clear()
+          ..addAll(conversa?.mensagens ?? []);
+        carregando = false;
+      });
+      descer();
+    } on ApiErro catch (e) {
+      if (!mounted) return;
+      if (e.status == 401) {
+        expirou();
+        return;
+      }
+      setState(() => carregando = false);
+      avisar(e.mensagem);
+    } catch (e) {
+      debugPrint('falha na requisição: $e');
+      if (!mounted) return;
+      setState(() => carregando = false);
+      avisar('Não foi possível falar com o servidor.');
+    }
+  }
+
+  void enviar() async {
+    final texto = campo.text.trim();
+    if (texto.isEmpty || aguardando || conversaId == null) return;
+
+    setState(() {
+      mensagens.add(Mensagem('usuario', texto));
+      aguardando = true;
+      campo.clear();
+    });
+    descer();
+
+    try {
+      final resposta = await enviarResposta(widget.sessao, conversaId!, texto);
+      if (!mounted) return;
+
+      final pergunta = resposta['pergunta'];
+      final tarefas = resposta['tarefas'];
+
+      setState(() {
+        aguardando = false;
+        if (pergunta != null) mensagens.add(Mensagem('assistente', '$pergunta'));
+      });
+      descer();
+      cursor.requestFocus();
+
+      if ('$pergunta'.startsWith('Houve algum erro interno')) {
+        avisar(
+          'O assistente teve um problema. Inicie outra conversa.',
+          acao: SnackBarAction(
+            label: 'Nova conversa',
+            onPressed: () => novaConversa(context, widget.sessao),
+          ),
+        );
+      }
+      if (tarefas is List) {
+        oferecerTarefas(tarefas.map((t) => '$t').toList());
+      }
+    } on ApiErro catch (e) {
+      if (!mounted) return;
+      if (e.status == 401) {
+        expirou();
+        return;
+      }
+      desfazerEnvio(texto);
+      avisar(e.mensagem);
+    } catch (e) {
+      debugPrint('falha na requisição: $e');
+      if (!mounted) return;
+      desfazerEnvio(texto);
+      avisar('Não foi possível falar com o servidor.');
+    }
+  }
+
+  void desfazerEnvio(String texto) {
+    setState(() {
+      mensagens.removeLast();
+      aguardando = false;
+      campo.text = texto;
+    });
+  }
+
+  void oferecerTarefas(List<String> tarefas) async {
+    setState(() {
+      mensagens.add(
+        Mensagem(
+          'assistente',
+          'Lista de tarefas sugerida:\n${tarefas.map((t) => '• $t').join('\n')}',
+        ),
+      );
+    });
+    descer();
+
+    final escolha = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogo) => AlertDialog(
+        backgroundColor: superficie,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+        title: const Text(
+          'Lista de tarefas pronta',
+          style: TextStyle(color: texto, fontSize: 17),
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'O assistente sugeriu ${tarefas.length} tarefa(s). '
+                'O que você quer fazer?',
+                style: const TextStyle(color: textoFraco, fontSize: 14),
+              ),
+              const SizedBox(height: 12),
+              for (final tarefa in tarefas)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 3),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Padding(
+                        padding: EdgeInsets.only(top: 2),
+                        child: Icon(
+                          Icons.radio_button_unchecked,
+                          size: 15,
+                          color: acento,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          tarefa,
+                          style: const TextStyle(color: texto, fontSize: 14),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogo, 'continuar'),
+            style: TextButton.styleFrom(foregroundColor: textoFraco),
+            child: const Text('Continuar o chat'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogo, 'adicionar'),
+            style: TextButton.styleFrom(foregroundColor: acento),
+            child: const Text('Adicionar à minha lista'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogo, 'substituir'),
+            style: FilledButton.styleFrom(
+              backgroundColor: acento,
+              foregroundColor: Colors.white,
+              shape:
+                  RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+            ),
+            child: const Text('Criar nova lista'),
+          ),
+        ],
+      ),
+    );
+
+    if (escolha == null || escolha == 'continuar' || !mounted) return;
+
+    final navegador = Navigator.of(context);
+    final mensageiro = ScaffoldMessenger.of(context);
+
+    try {
+      await gravarTarefas(
+        widget.sessao,
+        tarefas,
+        substituir: escolha == 'substituir',
+      );
+      if (!mounted) return;
+      navegador.pushReplacement(
+        MaterialPageRoute(builder: (_) => Lista(sessao: widget.sessao)),
+      );
+      mensageiro.showSnackBar(
+        SnackBar(
+          content: Text(
+            escolha == 'substituir'
+                ? 'Nova lista de tarefas criada.'
+                : 'Tarefas adicionadas à sua lista.',
+          ),
+        ),
+      );
+    } on ApiErro catch (e) {
+      if (!mounted) return;
+      if (e.status == 401) {
+        expirou();
+        return;
+      }
+      avisar(e.mensagem);
+    } catch (e) {
+      debugPrint('falha na requisição: $e');
+      if (!mounted) return;
+      avisar('Não foi possível falar com o servidor.');
+    }
+  }
+
+  void expirou() async {
+    if (saiu) return;
+    saiu = true;
+
+    await avisarSessaoExpirada(context);
+
+    if (!mounted) return;
+    Navigator.pushAndRemoveUntil(
+      context,
+      MaterialPageRoute(builder: (_) => const Login()),
+      (rota) => false,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      drawer: menu(context, widget.sessao, 'chat'),
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 560),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  cabecalho(),
+                  const SizedBox(height: 14),
+                  Expanded(child: conversa()),
+                  const SizedBox(height: 10),
+                  caixaDeTexto(),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget cabecalho() {
+    return Row(
+      children: [
+        botaoDoMenu(),
+        const SizedBox(width: 6),
+        const Expanded(
+          child: Text(
+            'Chat',
+            style: TextStyle(
+              fontSize: 21,
+              fontWeight: FontWeight.w700,
+              color: texto,
+              letterSpacing: -0.3,
+            ),
+          ),
+        ),
+        IconButton(
+          tooltip: 'Recarregar',
+          onPressed: carregando || aguardando ? null : carregar,
+          icon: const Icon(Icons.refresh, size: 19, color: textoFraco),
+        ),
+      ],
+    );
+  }
+
+  Widget conversa() {
+    if (carregando) {
+      return const Center(
+        child: SizedBox(
+          width: 26,
+          height: 26,
+          child: CircularProgressIndicator(color: acento, strokeWidth: 2.5),
+        ),
+      );
+    }
+
+    return ListView.builder(
+      controller: rolagem,
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      itemCount: mensagens.length + (aguardando ? 1 : 0),
+      itemBuilder: (context, i) {
+        if (i == mensagens.length) {
+          return balao(Mensagem('assistente', 'digitando...'), digitando: true);
+        }
+        return balao(mensagens[i]);
+      },
+    );
+  }
+
+  Widget balao(Mensagem mensagem, {bool digitando = false}) {
+    final doUsuario = mensagem.doUsuario;
+
+    return Align(
+      alignment: doUsuario ? Alignment.centerRight : Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 400),
+        child: Padding(
+          padding: EdgeInsets.only(
+            top: 6,
+            bottom: 6,
+            left: doUsuario ? 48 : 10,
+            right: doUsuario ? 10 : 48,
+          ),
+          child: CustomPaint(
+            painter: Balao(doUsuario ? acento : corBalao, doUsuario),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(13, 9, 13, 9 + cauda),
+              child: Text(
+                mensagem.conteudo,
+                style: TextStyle(
+                  fontSize: 14.5,
+                  height: 1.3,
+                  color: doUsuario
+                      ? Colors.white
+                      : (digitando ? textoFraco : texto),
+                  fontStyle: digitando ? FontStyle.italic : FontStyle.normal,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget caixaDeTexto() {
+    final bloqueado = carregando || aguardando || conversaId == null;
+    const borda = OutlineInputBorder(
+      borderRadius: BorderRadius.all(Radius.circular(22)),
+      borderSide: BorderSide(color: divisor),
+    );
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          child: TextField(
+            controller: campo,
+            focusNode: cursor,
+            enabled: !bloqueado,
+            maxLength: 140,
+            textInputAction: TextInputAction.send,
+            onSubmitted: (_) => enviar(),
+            style: const TextStyle(fontSize: 15, color: texto),
+            decoration: InputDecoration(
+              hintText: aguardando
+                  ? 'Aguardando a resposta...'
+                  : 'Escreva uma mensagem',
+              hintStyle: const TextStyle(color: textoFraco, fontSize: 15),
+              counterStyle: const TextStyle(color: textoFraco, fontSize: 11),
+              isDense: true,
+              filled: true,
+              fillColor: superficie,
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+              border: borda,
+              enabledBorder: borda,
+              disabledBorder: borda,
+              focusedBorder: borda.copyWith(
+                borderSide: const BorderSide(color: acento, width: 1.5),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        IconButton.filled(
+          tooltip: 'Enviar',
+          onPressed: bloqueado ? null : enviar,
+          style: IconButton.styleFrom(
+            backgroundColor: acento,
+            foregroundColor: Colors.white,
+            disabledBackgroundColor: const Color(0xFF2B4670),
+            fixedSize: const Size(46, 46),
+          ),
+          icon: aguardando
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : const Icon(Icons.send, size: 20),
+        ),
+      ],
+    );
+  }
+}
+
+class Balao extends CustomPainter {
+  final Color cor;
+  final bool doUsuario;
+
+  Balao(this.cor, this.doUsuario);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rodape = size.height - cauda;
+    final corpo = Path()
+      ..addRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(0, 0, size.width, rodape),
+          const Radius.circular(12),
+        ),
+      );
+
+    final ponta = Path();
+    if (doUsuario) {
+      ponta
+        ..moveTo(size.width - 32, rodape - 1)
+        ..lineTo(size.width + 8, size.height)
+        ..lineTo(size.width - 12, rodape - 1)
+        ..close();
+    } else {
+      ponta
+        ..moveTo(32, rodape - 1)
+        ..lineTo(-8, size.height)
+        ..lineTo(12, rodape - 1)
+        ..close();
+    }
+
+    final tinta = Paint()..color = cor;
+    canvas.drawShadow(corpo, Colors.black, 3, false);
+    canvas.drawShadow(ponta, Colors.black, 3, false);
+    canvas.drawPath(corpo, tinta);
+    canvas.drawPath(ponta, tinta);
+  }
+
+  @override
+  bool shouldRepaint(Balao antigo) =>
+      antigo.cor != cor || antigo.doUsuario != doUsuario;
 }
